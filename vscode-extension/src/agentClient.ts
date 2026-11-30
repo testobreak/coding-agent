@@ -12,6 +12,22 @@ export interface EditorContext {
     unsaved_buffer?: string;
 }
 
+export interface EditProposal {
+    file_path: string;          // absolute path of the file to change
+    proposed_content: string;   // full new file content
+    diff: string;               // unified diff, for display/logging
+}
+
+/** Final payload of /modify. Files on disk are untouched until the user accepts. */
+export interface ModifyResult {
+    status: 'success' | 'no_changes' | 'failed';
+    message?: string;
+    proposals?: EditProposal[];
+    file_path?: string | null;  // first proposal (legacy fields)
+    patch?: string | null;
+    task_id?: string;
+}
+
 export class AgentClient {
     private static baseUrl = 'http://localhost:8000';
 

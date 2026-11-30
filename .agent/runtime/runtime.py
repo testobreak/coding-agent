@@ -67,7 +67,9 @@ class Runtime:
             "[Runtime] Runtime.start() is legacy. Use CursorServer.start() instead."
         )
 
-    def run_goal(self, goal, on_progress=None):
+    def run_goal(self, goal, on_progress=None, editor_context=None,
+                 preview=False, force_edit=False):
         from apps.cursor_runtime import CursorRuntime
         cursor_runtime = CursorRuntime(self._services)
-        return cursor_runtime.run_goal(goal, on_progress)
+        return cursor_runtime.run_goal(goal, on_progress, editor_context=editor_context,
+                                       preview=preview, force_edit=force_edit)

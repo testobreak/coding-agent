@@ -67,19 +67,33 @@ class CursorRuntime:
             print(f"[CursorRuntime] Server encountered fatal error: {e}")
             raise
 
-    def run_goal(self, goal: str, on_progress=None):
-        # Resolve active_file and editor_context first
-        from context.session_cache import SessionCache
-        session_ctx = SessionCache.get_session("default")
-        editor_context = getattr(session_ctx, "editor_context", None) if session_ctx else None
+    def run_goal(self, goal: str, on_progress=None, editor_context=None,
+                 preview: bool = False, force_edit: bool = False):
+        """Route `goal` and run it on the CursorEngine.
+
+        editor_context: the requesting editor's RuntimeContext. Passed explicitly
+            (not via shared session state) so concurrent requests cannot see each
+            other's editor. Falls back to the session cache when omitted.
+        preview: return an edit proposal instead of writing files (see CursorEngine.run).
+        force_edit: the caller asked for a modification (e.g. /modify), so never
+            route to the explain/analyze pipelines.
+        """
+        if editor_context is None:
+            from context.session_cache import SessionCache
+            session_ctx = SessionCache.get_session("default")
+            editor_context = getattr(session_ctx, "editor_context", None) if session_ctx else None
 
         # Resolve routing decision using FastPathRouter
         from runtime.fast_path_router import FastPathRouter
+        from core.execution_mode import TaskIntentMode
 
         route_decision = FastPathRouter.route(goal, editor_context)
         execution_mode = route_decision.execution_mode
+        if force_edit and execution_mode not in (TaskIntentMode.INLINE, TaskIntentMode.PATCH):
+            execution_mode = TaskIntentMode.PATCH
 
         # Route to CursorEngine for pure stateless Cursor execution
         from execution.cursor_engine import CursorEngine
         engine = CursorEngine(self.services)
-        return engine.run(goal, execution_mode, on_progress)
+        return engine.run(goal, execution_mode, on_progress,
+                          editor_context=editor_context, preview=preview)

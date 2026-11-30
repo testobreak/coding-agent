@@ -19,15 +19,9 @@ class FastValidator:
             parser = Parser(lang)
             tree = parser.parse(code.encode("utf-8"))
             
-            def has_error(node):
-                if node.type in ("ERROR", "MISSING"):
-                    return True
-                for child in node.children:
-                    if has_error(child):
-                        return True
-                return False
-                
-            if has_error(tree.root_node):
+            # has_error covers ERROR nodes and MISSING tokens (whose node.type is the
+            # missing token itself, e.g. ";" or ")", never the string "MISSING").
+            if tree.root_node.has_error:
                 return False, "Tree-sitter syntax validation failed (Java)."
             return True, None
         except Exception as e:
@@ -43,15 +37,9 @@ class FastValidator:
             parser = Parser(lang)
             tree = parser.parse(code.encode("utf-8"))
             
-            def has_error(node):
-                if node.type in ("ERROR", "MISSING"):
-                    return True
-                for child in node.children:
-                    if has_error(child):
-                        return True
-                return False
-                
-            if has_error(tree.root_node):
+            # has_error covers ERROR nodes and MISSING tokens (whose node.type is the
+            # missing token itself, e.g. ";" or ")", never the string "MISSING").
+            if tree.root_node.has_error:
                 return False, "Tree-sitter syntax validation failed (TypeScript)."
             return True, None
         except Exception as e:

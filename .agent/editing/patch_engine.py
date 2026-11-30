@@ -126,15 +126,8 @@ class PatchEngine:
                         parser = Parser(lang)
                         tree = parser.parse(patched_content.encode("utf-8"))
                         
-                        def has_syntax_error(node) -> bool:
-                            if node.type in ("ERROR", "MISSING"):
-                                return True
-                            for child in node.children:
-                                if has_syntax_error(child):
-                                    return True
-                            return False
-                            
-                        if has_syntax_node_error := has_syntax_error(tree.root_node):
+                        # has_error covers ERROR nodes and MISSING tokens (e.g. an unclosed paren)
+                        if tree.root_node.has_error:
                             print(f"[PatchEngine] Tree-sitter syntax validation failed for {file_path} (Language: {lang_str})")
                             return False
                 

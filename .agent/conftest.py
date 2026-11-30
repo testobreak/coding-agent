@@ -5,6 +5,17 @@
 # test_final_roadmap.py / test_syntax_guardrail.py run `git reset --hard`
 # against the repository, which would silently discard uncommitted work.
 # Run them directly instead, e.g.:  cd .agent && python test_final_roadmap.py
+import os
+import sys
+
+# Tests import .agent modules top-level (rootdir) and repository_intelligence,
+# which lives next to .agent; make both importable regardless of which test
+# file happens to be collected first.
+_AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (_AGENT_DIR, os.path.dirname(_AGENT_DIR)):
+    if _p not in sys.path:
+        sys.path.append(_p)
+
 collect_ignore = [
     # Destructive: run `git reset --hard` at import time (also self-guarded).
     "test_final_roadmap.py",

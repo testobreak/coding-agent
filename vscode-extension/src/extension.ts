@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { AgentClient } from './agentClient';
+import { AgentClient, ModifyResult } from './agentClient';
 import { getEditorContext } from './selection';
 import { getWorkspaceDiagnostics } from './diagnostics';
 import { InlineEditManager } from './inlineEdit';
@@ -34,11 +34,7 @@ export function activate(context: vscode.ExtensionContext) {
                         progress.report({ message: update.content });
                     }
                 });
-                if (response && response.status === 'success' && response.patch && response.file_path) {
-                    await InlineEditManager.showDiffPreview(response.file_path, response.patch);
-                } else {
-                    vscode.window.showInformationMessage(`Agent completed: no patches to apply.`);
-                }
+                await presentModifyResult(response, 'Agent completed: no changes were needed.');
             } catch (e: any) {
                 vscode.window.showErrorMessage(`Agent failed: ${e.message}`);
             }
@@ -75,11 +71,7 @@ export function activate(context: vscode.ExtensionContext) {
                         progress.report({ message: update.content });
                     }
                 });
-                if (response && response.status === 'success' && response.patch && response.file_path) {
-                    await InlineEditManager.showDiffPreview(response.file_path, response.patch);
-                } else {
-                    vscode.window.showInformationMessage(`Agent completed: no patches needed.`);
-                }
+                await presentModifyResult(response, 'Agent completed: no patches needed.');
             } catch (e: any) {
                 vscode.window.showErrorMessage(`Agent failed to repair: ${e.message}`);
             }
@@ -154,6 +146,31 @@ function pathBasename(filePath?: string): string {
     if (!filePath) { return 'file'; }
     const parts = filePath.split(/[/\\]/);
     return parts[parts.length - 1];
+}
+
+/** Show each proposed file change from /modify as a diff with Accept/Reject. */
+async function presentModifyResult(response: ModifyResult | undefined, noChangesMessage: string) {
+    if (!response || response.status === 'no_changes') {
+        vscode.window.showInformationMessage(noChangesMessage);
+        return;
+    }
+    if (response.status !== 'success') {
+        vscode.window.showErrorMessage(`Agent failed: ${response.message || 'unknown error'}`);
+        return;
+    }
+    const proposals = response.proposals || [];
+    if (proposals.length === 0) {
+        // Older servers: only a patch string for one file
+        if (response.patch && response.file_path) {
+            await InlineEditManager.showDiffPreview(response.file_path, response.patch);
+        } else {
+            vscode.window.showInformationMessage(noChangesMessage);
+        }
+        return;
+    }
+    for (const proposal of proposals) {
+        await InlineEditManager.showProposal(proposal.file_path, proposal.proposed_content);
+    }
 }
 
 export function deactivate() {

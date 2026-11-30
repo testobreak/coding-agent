@@ -36,6 +36,11 @@ from editing.patch_applier import PatchApplier
 # Upper bound on request bodies (unsaved buffers can be large, but not unbounded).
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
+# Edits share the runtime's StateManager, the files on disk and the git stash, and
+# the server is threaded: run at most one /modify edit pipeline at a time.
+import threading
+_EDIT_LOCK = threading.Lock()
+
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 # Origins an editor webview may legitimately send (VS Code / Cursor / Theia webviews).
 _ALLOWED_ORIGIN_RE = re.compile(r"^(vscode-webview|vscode-file|cursor-webview|theia-webview)://", re.IGNORECASE)
@@ -328,21 +333,33 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
 
         try:
             task_id = str(os.urandom(16).hex())
-            state = runtime.state_manager.create_task(goal=query, task_id=task_id)
-            state.runtime_context = runtime_ctx
-            
-            # Compile plan & run patch edits with progress stream
-            runtime.run_goal(query, on_progress=on_progress)
-            
-            # Collect diffs
-            pending = getattr(runtime.state_manager, "pending_patch", None)
-            response_data = {
-                "status": "success",
-                "task_id": task_id,
-                "patch": pending.get("patch") if pending else None,
-                "file_path": pending.get("file_path") if pending else None
-            }
-            on_progress("done", response_data)
+            if not _EDIT_LOCK.acquire(blocking=False):
+                on_progress("status", "Waiting for the previous edit to finish...")
+                _EDIT_LOCK.acquire()
+            try:
+                # Run the edit pipeline in preview mode: the files on disk are left
+                # untouched and the proposal is returned for review in the editor.
+                result = runtime.run_goal(
+                    query,
+                    on_progress=on_progress,
+                    editor_context=runtime_ctx,
+                    preview=True,
+                    force_edit=True,
+                )
+            finally:
+                _EDIT_LOCK.release()
+
+            if isinstance(result, dict):
+                response_data = dict(result)
+            else:  # defensive: a non-edit path returned plain text
+                response_data = {"status": "failed", "message": str(result), "proposals": [],
+                                 "file_path": None, "patch": None}
+            response_data["task_id"] = task_id
+
+            if response_data["status"] == "failed":
+                on_progress("error", f"Modification failed: {response_data.get('message')}")
+            else:
+                on_progress("done", response_data)
         except Exception as e:
             try:
                 data = json.dumps({"type": "error", "content": f"Modification failed: {e}"})

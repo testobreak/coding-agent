@@ -72,12 +72,22 @@ class TestStreamServer(unittest.TestCase):
             }
         }
 
-        # Stub the cursor runtime (the legacy Runtime.engine no longer exists) with a
-        # fake that streams a status event the way CursorEngine does.
-        def fake_run_goal(goal, on_progress=None):
+        # Stub the cursor runtime with a fake that streams a status event the way
+        # CursorEngine does and returns a preview proposal.
+        seen = {}
+
+        def fake_run_goal(goal, on_progress=None, editor_context=None, preview=False, force_edit=False):
+            seen.update(editor_context=editor_context, preview=preview, force_edit=force_edit)
             if on_progress:
                 on_progress("status", "Thinking...")
-            return "SUCCESS"
+            return {
+                "status": "success",
+                "message": "SUCCESS",
+                "proposals": [{"file_path": "/repo/src/test.py",
+                               "proposed_content": "modified\n", "diff": "-original\n+modified\n"}],
+                "file_path": "/repo/src/test.py",
+                "patch": "-original\n+modified\n",
+            }
 
         runtime = AgentHTTPHandler.get_runtime()
         # Keep the patch active until the stream is fully consumed: requests returns
@@ -102,10 +112,34 @@ class TestStreamServer(unittest.TestCase):
         self.assertTrue(len(status_events) > 0)
         self.assertEqual(status_events[0]["content"], "Thinking...")
 
-        # Verify we got the final done event with patch payload
+        # Verify we got the final done event with the proposal payload
         done_events = [e for e in events if e["type"] == "done"]
         self.assertEqual(len(done_events), 1)
         self.assertEqual(done_events[0]["content"]["status"], "success")
+        self.assertEqual(done_events[0]["content"]["proposals"][0]["proposed_content"], "modified\n")
+
+        # The editor's context must reach the engine, in preview + forced-edit mode
+        self.assertEqual(seen["editor_context"].active_file, "src/test.py")
+        self.assertTrue(seen["preview"])
+        self.assertTrue(seen["force_edit"])
+
+    def test_modify_failure_reports_error_event(self):
+        def failing_run_goal(goal, on_progress=None, **kwargs):
+            return {"status": "failed", "message": "FAILED: Symbol 'x' could not be resolved",
+                    "proposals": [], "file_path": None, "patch": None}
+
+        runtime = AgentHTTPHandler.get_runtime()
+        with patch.object(runtime, "run_goal", side_effect=failing_run_goal):
+            response = requests.post(f"http://localhost:{self.PORT}/modify",
+                                     json={"query": "rename x", "editor_context": {}},
+                                     stream=True, timeout=30)
+            events = [json.loads(l.decode("utf-8")[5:].strip())
+                      for l in response.iter_lines() if l and l.startswith(b"data:")]
+
+        types = [e["type"] for e in events]
+        self.assertIn("error", types)
+        self.assertNotIn("done", types)  # a failure must not be reported as success
+        self.assertIn("could not be resolved", events[-1]["content"])
 
     @patch("runtime.fast_path_router.FastPathRouter.route")
     @patch("context.context_builder.ContextBuilder.build_planning_context")

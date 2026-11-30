@@ -38,17 +38,22 @@ class CursorEngine:
     def executor(self):
         return self.services.executor
 
-    def run(self, goal: str, execution_mode: TaskIntentMode, on_progress=None) -> Any:
-        # Enforce hard architectural invariant
-        planner = None
-        task_state = None
-        reflection = None
+    def run(self, goal: str, execution_mode: TaskIntentMode, on_progress=None,
+            editor_context=None, preview: bool = False) -> Any:
+        """Run one request.
 
+        editor_context: the caller's RuntimeContext (active file, cursor, selection,
+            diagnostics). Falls back to the shared session cache when omitted.
+        preview: for INLINE/PATCH edits, run the full edit + validation pipeline but
+            leave the files on disk untouched and return an edit proposal dict
+            (see _build_proposal) instead of a status string.
+        """
         print(f"[CursorEngine] Running goal: '{goal}' (mode: {execution_mode}, stateless)")
 
         # Resolve active_file and editor_context first
         session_ctx = SessionCache.get_session("default")
-        editor_context = getattr(session_ctx, "editor_context", None) if session_ctx else None
+        if editor_context is None and session_ctx is not None:
+            editor_context = getattr(session_ctx, "editor_context", None)
 
         active_file = None
         if editor_context:
@@ -191,28 +196,95 @@ NEW REPOSITORY CONTEXT:
                     if sel:
                         has_selection = True
 
-                if has_selection:
-                    result = self._execute_lane1_inline_edit(
-                        goal=goal,
-                        editor_context=editor_context,
-                        active_file=active_file,
-                        task_id=transient_task_id,
-                        on_progress=on_progress
-                    )
-                else:
-                    result = self._execute_lane2_symbol_edit(
-                        goal=goal,
-                        editor_context=editor_context,
-                        active_file=active_file,
-                        task_id=transient_task_id,
-                        on_progress=on_progress
-                    )
+                if preview:
+                    self.file_manager.start_write_journal()
+                journal = {}
+                try:
+                    if has_selection:
+                        result = self._execute_lane1_inline_edit(
+                            goal=goal,
+                            editor_context=editor_context,
+                            active_file=active_file,
+                            task_id=transient_task_id,
+                            on_progress=on_progress
+                        )
+                    else:
+                        result = self._execute_lane2_symbol_edit(
+                            goal=goal,
+                            editor_context=editor_context,
+                            active_file=active_file,
+                            task_id=transient_task_id,
+                            on_progress=on_progress
+                        )
+                finally:
+                    if preview:
+                        journal = self.file_manager.stop_write_journal()
 
-                return result
+                if not preview:
+                    return result
+                return self._build_proposal(result, journal)
         finally:
             # Invariant cleanup: ensure state manager reference is cleared
             self.state_manager.state = None
             self.state_manager.task_id = None
+
+    # ── Edit proposals (preview mode) ────────────────────────────────────────
+
+    def _build_proposal(self, result: Any, journal: Dict[str, Any]) -> Dict[str, Any]:
+        """Capture what the edit lane wrote, restore the originals on disk, and
+        return a reviewable proposal.
+
+        Returns {"status": "success" | "failed" | "no_changes", "message": str,
+                 "proposals": [{"file_path", "proposed_content", "diff"}],
+                 "file_path", "patch"}  (the last two mirror the first proposal).
+        """
+        import difflib
+
+        message = result if isinstance(result, str) else str(result)
+        succeeded = isinstance(result, str) and result.startswith("SUCCESS")
+
+        proposals: List[Dict[str, Any]] = []
+        try:
+            if succeeded:
+                for entry in journal.values():
+                    new_bytes = entry.path.read_bytes() if entry.path.exists() else None
+                    if new_bytes == entry.original_bytes:
+                        continue
+                    old_text = (entry.original_bytes or b"").decode("utf-8", errors="replace")
+                    new_text = (new_bytes or b"").decode("utf-8", errors="replace")
+                    try:
+                        label = entry.path.relative_to(self.file_manager.root).as_posix()
+                    except ValueError:
+                        label = entry.path.name
+                    diff = "".join(difflib.unified_diff(
+                        old_text.splitlines(keepends=True),
+                        new_text.splitlines(keepends=True),
+                        fromfile=f"a/{label}", tofile=f"b/{label}",
+                    ))
+                    proposals.append({
+                        "file_path": str(entry.path),
+                        "proposed_content": new_text,
+                        "diff": diff,
+                    })
+        finally:
+            # Whatever happened, the user's files go back exactly as they were;
+            # changes only land when the user accepts the proposal in the editor.
+            self.file_manager.restore_journal(journal)
+
+        if not succeeded:
+            status = "failed"
+        elif not proposals:
+            status = "no_changes"
+        else:
+            status = "success"
+        first = proposals[0] if proposals else {}
+        return {
+            "status": status,
+            "message": message,
+            "proposals": proposals,
+            "file_path": first.get("file_path"),
+            "patch": first.get("diff"),
+        }
 
     # ── Edit Lane Helpers ────────────────────────────────────────────────────
 
@@ -402,16 +474,12 @@ Do NOT include any explanations, markdown code blocks, or commentary in your res
                     new_content = self.file_manager.read_file(active_file)
                     tree = parser.parse(new_content.encode("utf-8"))
                     
-                    def has_error(node) -> bool:
-                        if node.type in ("ERROR", "MISSING"):
-                            return True
-                        for child in node.children:
-                            if has_error(child):
-                                return True
-                        return False
-                        
-                    if has_error(tree.root_node):
+                    # has_error covers ERROR nodes and MISSING tokens (e.g. an unclosed paren)
+                    if tree.root_node.has_error:
                         print("[Lane 1] Syntax error detected. Escalating to one-shot lazy self-repair.")
+                        # Undo the broken attempt first: the retry re-applies at the
+                        # original start/end lines, which are only valid on the original.
+                        self.file_manager.write_file(active_file, original_code)
                         return self._retry_lane1_with_error(
                             goal=goal,
                             original_code=original_code,
@@ -426,7 +494,18 @@ Do NOT include any explanations, markdown code blocks, or commentary in your res
                 
             return "SUCCESS"
         else:
-            return "FAILED: Patch engine rejected changes."
+            # PatchEngine validates before writing, so the file is still the original;
+            # give the model one self-repair attempt, same as a post-write syntax error.
+            print("[Lane 1] Patch engine rejected the edit. Escalating to one-shot self-repair.")
+            return self._retry_lane1_with_error(
+                goal=goal,
+                original_code=original_code,
+                target_code=target_code,
+                active_file=active_file,
+                start_line=start_line,
+                end_line=end_line,
+                on_progress=on_progress
+            )
 
     def _retry_lane1_with_error(self, goal: str, original_code: str, target_code: str, active_file: str, start_line: int, end_line: int, on_progress) -> str:
         if on_progress:
@@ -479,15 +558,8 @@ Do NOT include any explanations, markdown code blocks, or commentary in your res
                     new_content = self.file_manager.read_file(active_file)
                     tree = parser.parse(new_content.encode("utf-8"))
                     
-                    def has_error(node) -> bool:
-                        if node.type in ("ERROR", "MISSING"):
-                            return True
-                        for child in node.children:
-                            if has_error(child):
-                                return True
-                        return False
-                        
-                    if has_error(tree.root_node):
+                    # has_error covers ERROR nodes and MISSING tokens (e.g. an unclosed paren)
+                    if tree.root_node.has_error:
                         print("[Lane 1 Retry] Syntax error still detected. Reverting to original.")
                         self.file_manager.write_file(active_file, original_code)
                         return "FAILED: Syntax error in generated code."
