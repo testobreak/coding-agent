@@ -542,8 +542,8 @@ Do NOT include any explanations, markdown code blocks, or commentary in your res
         if on_progress:
             on_progress("status", f"Modifying symbol '{symbol_name}' using SymbolEditor...")
 
-        from engines.patch_engine import _get_symbol_editor
-        symbol_editor = _get_symbol_editor(self)
+        from editing.symbol_editor_factory import build_symbol_editor
+        symbol_editor = build_symbol_editor(self)
         try:
             res = symbol_editor.modify(
                 symbol_name=symbol_name,

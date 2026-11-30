@@ -81,7 +81,7 @@ class TestComplexityRouting(unittest.TestCase):
         self.runtime.llm.chat.assert_not_called()
 
     @patch("runtime.fast_path_router.FastPathRouter.route")
-    @patch("engines.patch_engine._get_symbol_editor")
+    @patch("editing.symbol_editor_factory.build_symbol_editor")
     def test_patch_execution_success(self, mock_get_editor, mock_route):
         mock_route.return_value = RouteDecision(
             execution_mode=ExecutionMode.PATCH,
@@ -103,7 +103,7 @@ class TestComplexityRouting(unittest.TestCase):
         mock_editor.modify.assert_called_once()
 
     @patch("runtime.fast_path_router.FastPathRouter.route")
-    @patch("engines.patch_engine._get_symbol_editor")
+    @patch("editing.symbol_editor_factory.build_symbol_editor")
     def test_patch_execution_one_shot_repair(self, mock_get_editor, mock_route):
         mock_route.return_value = RouteDecision(
             execution_mode=ExecutionMode.PATCH,
@@ -128,7 +128,7 @@ class TestComplexityRouting(unittest.TestCase):
         self.assertEqual(mock_editor.modify.call_count, 2)
 
     @patch("runtime.fast_path_router.FastPathRouter.route")
-    @patch("engines.patch_engine._get_symbol_editor")
+    @patch("editing.symbol_editor_factory.build_symbol_editor")
     def test_patch_execution_failed_rollback(self, mock_get_editor, mock_route):
         mock_route.return_value = RouteDecision(
             execution_mode=ExecutionMode.PATCH,

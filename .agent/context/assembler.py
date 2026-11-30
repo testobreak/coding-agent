@@ -260,6 +260,11 @@ class ContextAssembler:
             max_history=max_history,
         )
 
+    @property
+    def compressor(self) -> ContextCompressor:
+        """Shared chunk compressor (used directly by the assist/cursor engines)."""
+        return self.agent_assembler.compressor
+
     def build(
         self,
         state: TaskState,

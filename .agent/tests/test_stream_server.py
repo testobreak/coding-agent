@@ -72,21 +72,29 @@ class TestStreamServer(unittest.TestCase):
             }
         }
 
-        # Mock self.engine.run inside Runtime so it doesn't fail
+        # Stub the cursor runtime (the legacy Runtime.engine no longer exists) with a
+        # fake that streams a status event the way CursorEngine does.
+        def fake_run_goal(goal, on_progress=None):
+            if on_progress:
+                on_progress("status", "Thinking...")
+            return "SUCCESS"
+
         runtime = AgentHTTPHandler.get_runtime()
-        with patch.object(runtime.engine, "run") as mock_engine_run:
-            response = requests.post(f"http://localhost:{self.PORT}/modify", json=payload, stream=True)
+        # Keep the patch active until the stream is fully consumed: requests returns
+        # as soon as headers arrive, while the handler is still running run_goal.
+        with patch.object(runtime, "run_goal", side_effect=fake_run_goal):
+            response = requests.post(f"http://localhost:{self.PORT}/modify", json=payload, stream=True, timeout=30)
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.headers.get("Content-Type"), "text/event-stream")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "text/event-stream")
 
-        events = []
-        for line in response.iter_lines():
-            if line:
-                line_str = line.decode('utf-8')
-                if line_str.startswith("data:"):
-                    event_data = json.loads(line_str.replace("data:", "").strip())
-                    events.append(event_data)
+            events = []
+            for line in response.iter_lines():
+                if line:
+                    line_str = line.decode('utf-8')
+                    if line_str.startswith("data:"):
+                        event_data = json.loads(line_str.replace("data:", "").strip())
+                        events.append(event_data)
 
         self.assertTrue(len(events) >= 2)
         # Verify we got status events

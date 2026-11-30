@@ -61,6 +61,8 @@ def run_tests():
 
     # Write mock file content
     mock_file_path = Path(os.getcwd()) / file_row.path
+    # Only clean up backend/ afterwards if this test created it (never a real one).
+    backend_preexisted = (Path(os.getcwd()) / "backend").exists()
     mock_file_path.parent.mkdir(parents=True, exist_ok=True)
     mock_file_path.write_text("package com.example.service;\npublic class EmployeeService {\n    // line 3\n}\n", encoding="utf-8")
 
@@ -122,9 +124,22 @@ def run_tests():
             data = json.loads(res.read().decode('utf-8'))
             assert data["status"] == "registered"
             assert data["count"] == 1
-            # Check CORS header
-            assert res.headers.get("Access-Control-Allow-Origin") == "*"
-            print("  [OK] /diagnostics registered successfully with CORS.")
+            # Write endpoints must never be opened to arbitrary web origins
+            assert res.headers.get("Access-Control-Allow-Origin") != "*"
+            print("  [OK] /diagnostics registered successfully (no wildcard CORS).")
+
+        # A request driven by a random web page (foreign Origin) must be refused.
+        req = urllib.request.Request(
+            "http://127.0.0.1:8085/diagnostics",
+            data=json.dumps(diag_payload).encode('utf-8'),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"}
+        )
+        try:
+            urllib.request.urlopen(req)
+            raise AssertionError("foreign Origin was not rejected")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, e.code
+        print("  [OK] Foreign browser Origin rejected with 403.")
 
         # -------------------------------------------------------------
         # TEST 2: Context Retrieval
@@ -272,6 +287,23 @@ def run_tests():
             assert "line 3" in content
             print("  [OK] POST /editor/apply_patches applied structured patches successfully.")
 
+        # Paths outside the repository root must be refused.
+        outside = Path(os.getcwd()).parent / "outside_repo_patch_target.txt"
+        escape_payload = {"patches": [{"file_path": str(outside), "start_line": 1,
+                                       "end_line": 1, "replacement": "pwned"}]}
+        req = urllib.request.Request(
+            "http://127.0.0.1:8085/editor/apply_patches",
+            data=json.dumps(escape_payload).encode('utf-8'),
+            headers={"Content-Type": "application/json"}
+        )
+        try:
+            urllib.request.urlopen(req)
+            raise AssertionError("path outside repository was not rejected")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400, e.code
+        assert not outside.exists()
+        print("  [OK] /editor/apply_patches refused a path outside the repository.")
+
         if temp_patches_file.exists():
             temp_patches_file.unlink()
 
@@ -326,7 +358,7 @@ def run_tests():
         if mock_file_path.exists():
             mock_file_path.unlink()
         backend_dir = Path(os.getcwd()) / "backend"
-        if backend_dir.exists():
+        if backend_dir.exists() and not backend_preexisted:
             import shutil
             shutil.rmtree(backend_dir, ignore_errors=True)
         

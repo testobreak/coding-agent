@@ -20,6 +20,9 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(__file__))
 
+from core.console import ensure_utf8_stdio
+ensure_utf8_stdio()
+
 from db.connection import ensure_database, run_schema
 from repository.scanner import RepositoryScanner
 from indexing.symbol_indexer import SymbolIndexer

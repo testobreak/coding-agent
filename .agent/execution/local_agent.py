@@ -166,7 +166,8 @@ class LocalAgent:
 
         # Pass 1: Fast lexical scan (0 AST parsing calls)
         for file_path in source_files:
-            rel_path = str(file_path.relative_to(self.repo_root))
+            # POSIX separators: the "/dir/" heuristics below must also match on Windows.
+            rel_path = file_path.relative_to(self.repo_root).as_posix()
             path_lower = rel_path.lower()
             path_terms = [t for t in terms if t.lower() in path_lower]
 
@@ -467,7 +468,7 @@ class LocalAgent:
         if not resolved_file or not resolved_file.exists():
             raise FileNotFoundError(f"Could not resolve target file for instruction: '{instruction}'")
 
-        rel_path = str(resolved_file.relative_to(self.repo_root))
+        rel_path = resolved_file.relative_to(self.repo_root).as_posix()
         original_content = resolved_file.read_text(encoding="utf-8", errors="ignore")
         lines = original_content.splitlines()
 

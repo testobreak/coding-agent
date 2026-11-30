@@ -2,9 +2,19 @@
 #
 # Zero-dependency local agent API server running on localhost:8000.
 # Handles CORS and JSON routing to integrate the backend runtime with the VS Code extension.
+#
+# Security model: the server binds to 127.0.0.1 only, but several endpoints
+# write to disk, so it must also refuse requests driven by a web page the user
+# happens to have open (CSRF) or by a hostile DNS name re-bound to 127.0.0.1.
+# Editor clients (VS Code / JetBrains / Neovim) talk to it from a local process
+# and send no browser Origin header, so we:
+#   * reject any request whose Host header is not a loopback name,
+#   * reject any request carrying an Origin that is not an editor webview,
+#   * never emit a wildcard Access-Control-Allow-Origin.
 
 import json
 import os
+import re
 import sys
 from http.server import ThreadingHTTPServer as HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -14,11 +24,47 @@ from typing import Optional
 AGENT_ROOT = Path(__file__).resolve().parent.parent
 if str(AGENT_ROOT) not in sys.path:
     sys.path.insert(0, str(AGENT_ROOT))
+# repository_intelligence lives next to .agent; append (not prepend) so .agent modules win.
+if str(AGENT_ROOT.parent) not in sys.path:
+    sys.path.append(str(AGENT_ROOT.parent))
 
 from runtime.runtime import Runtime
 from runtime.editor.models import RuntimeContext, Diagnostic
 from editing.symbol_handle import SymbolHandle
 from editing.patch_applier import PatchApplier
+
+# Upper bound on request bodies (unsaved buffers can be large, but not unbounded).
+MAX_BODY_BYTES = 32 * 1024 * 1024
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
+# Origins an editor webview may legitimately send (VS Code / Cursor / Theia webviews).
+_ALLOWED_ORIGIN_RE = re.compile(r"^(vscode-webview|vscode-file|cursor-webview|theia-webview)://", re.IGNORECASE)
+
+
+def _repo_root() -> str:
+    """Repository root the editor's relative paths are resolved against."""
+    repo_root = os.getcwd()
+    if os.path.basename(repo_root) == ".agent":
+        repo_root = os.path.dirname(repo_root)
+    return os.path.abspath(repo_root)
+
+
+def _confine_to_repo(path: str) -> str:
+    """Resolve `path` (relative or absolute) and refuse anything outside the repo root."""
+    root = os.path.realpath(_repo_root())
+    full = os.path.realpath(os.path.join(root, path))
+    if os.path.normcase(os.path.commonpath([root, full])) != os.path.normcase(root):
+        raise ValueError(f"Path outside repository: {path}")
+    return full
+
+
+def _offset_to_line_col(content: str, offset: int):
+    """Convert a 0-based character offset into a (1-based line, 0-based column) pair."""
+    offset = max(0, min(int(offset), len(content)))
+    line = content.count("\n", 0, offset) + 1
+    col = offset - (content.rfind("\n", 0, offset) + 1)
+    return line, col
+
 
 class AgentHTTPHandler(BaseHTTPRequestHandler):
     _runtime = None
@@ -30,44 +76,95 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             cls._runtime = Runtime()
         return cls._runtime
 
+    # ------------------------------------------------------------------
+    # Request guards / headers
+    # ------------------------------------------------------------------
+    def _allowed_origin(self) -> Optional[str]:
+        origin = self.headers.get("Origin")
+        if origin and _ALLOWED_ORIGIN_RE.match(origin):
+            return origin
+        return None
+
+    def _check_request_source(self) -> bool:
+        """Reject DNS-rebinding (bad Host) and browser-page (foreign Origin) requests."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        hostname = host.rsplit(":", 1)[0] if not host.startswith("[") else host.split("]")[0] + "]"
+        if hostname not in _LOOPBACK_HOSTS:
+            self._send_json(403, {"error": "Forbidden host"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin and not self._allowed_origin():
+            self._send_json(403, {"error": "Forbidden origin"})
+            return False
+        return True
+
+    def _send_cors_headers(self):
+        origin = self._allowed_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
     def _set_headers(self, status=200):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self._send_cors_headers()
         self.end_headers()
+
+    def _send_json(self, status, obj):
+        self._set_headers(status)
+        self.wfile.write(json.dumps(obj).encode('utf-8'))
 
     def _set_sse_headers(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # The stream has no Content-Length, so its end is signalled by closing the
+        # socket. "keep-alive" here made http.server hold the connection open after
+        # the handler returned, hanging clients that read until EOF.
+        self.send_header("Connection", "close")
+        self._send_cors_headers()
         self.end_headers()
+        self.close_connection = True
 
     def do_OPTIONS(self):
-        self._set_headers(200)
+        if not self._check_request_source():
+            return
+        self.send_response(204)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
+        if not self._check_request_source():
+            return
         if self.path == "/editor/state":
-            self._set_headers(200)
-            self.wfile.write(json.dumps(AgentHTTPHandler._latest_editor_state).encode('utf-8'))
+            self._send_json(200, AgentHTTPHandler._latest_editor_state)
         else:
-            self._set_headers(404)
-            self.wfile.write(json.dumps({"error": "Endpoint not found"}).encode('utf-8'))
+            self._send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self):
-        content_length = int(self.headers.get('Content-Length', 0))
-        post_data = self.rfile.read(content_length).decode('utf-8')
-        
+        if not self._check_request_source():
+            return
+
         try:
+            content_length = int(self.headers.get('Content-Length', 0))
+        except ValueError:
+            content_length = -1
+        if content_length < 0 or content_length > MAX_BODY_BYTES:
+            self.close_connection = True
+            self._send_json(413 if content_length > MAX_BODY_BYTES else 400,
+                            {"error": "Invalid or oversized Content-Length"})
+            return
+
+        try:
+            post_data = self.rfile.read(content_length).decode('utf-8')
             payload = json.loads(post_data) if post_data else {}
+            if not isinstance(payload, dict):
+                raise ValueError("payload must be a JSON object")
         except Exception as e:
-            self._set_headers(400)
-            self.wfile.write(json.dumps({"error": f"Invalid JSON payload: {e}"}).encode('utf-8'))
+            self._send_json(400, {"error": f"Invalid JSON payload: {e}"})
             return
 
         if self.path == "/chat":
@@ -78,6 +175,8 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             self.handle_modify(payload)
         elif self.path == "/apply_patch":
             self.handle_apply_patch(payload)
+        elif self.path == "/preview_patch":
+            self.handle_preview_patch(payload)
         elif self.path == "/diagnostics":
             self.handle_diagnostics(payload)
         elif self.path == "/editor/state":
@@ -209,6 +308,9 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
 
     def handle_modify(self, payload):
         query = payload.get("query")
+        if not query:
+            self._send_json(400, {"error": "Missing 'query' field"})
+            return
         editor_context_json = payload.get("editor_context", {})
         
         runtime = self.get_runtime()
@@ -276,6 +378,21 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self.wfile.write(json.dumps({"error": f"Patch application error: {e}"}).encode('utf-8'))
 
+    def handle_preview_patch(self, payload):
+        """Apply a patch to caller-supplied content and return the result; never touches disk."""
+        content = payload.get("content")
+        patch = payload.get("patch")
+        if not isinstance(content, str) or not patch:
+            self._send_json(400, {"error": "Missing 'content' or 'patch' field"})
+            return
+        try:
+            new_content = PatchApplier().apply(content, patch)
+            self._send_json(200, {"status": "previewed", "content": new_content})
+        except ValueError as ve:
+            self._send_json(422, {"error": str(ve)})
+        except Exception as e:
+            self._send_json(500, {"error": f"Patch preview error: {e}"})
+
     def handle_diagnostics(self, payload):
         # Simply cache diagnostics
         diagnostics_json = payload.get("diagnostics", [])
@@ -318,22 +435,17 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             cursor_pos = (ctx_json["cursor_line"], ctx_json.get("cursor_column", 0))
         elif cursor_offset is not None and active_file:
             try:
-                import os
-                repo_root = os.getcwd()
-                if os.path.basename(repo_root) == ".agent":
-                    repo_root = os.path.dirname(repo_root)
-                full_path = os.path.join(repo_root, active_file)
-                
                 content = ctx_json.get("unsaved_buffer")
-                if not content and os.path.exists(full_path):
-                    with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                        content = f.read()
-                        
-                if content:
-                    lines = content[:cursor_offset].splitlines()
-                    line_num = len(lines) if lines else 1
-                    col_num = len(lines[-1]) if lines else 0
-                    cursor_pos = (line_num, col_num)
+                if content is None:
+                    full_path = _confine_to_repo(active_file)
+                    if os.path.exists(full_path):
+                        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+                            content = f.read()
+
+                if content is not None:
+                    # splitlines() drops a trailing empty line, which put a cursor sitting
+                    # right after a newline on the previous line; count newlines instead.
+                    cursor_pos = _offset_to_line_col(content, cursor_offset)
             except Exception:
                 pass
             
@@ -353,12 +465,8 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
 
         # Update VirtualWorkspace if unsaved buffer is provided
         if active_file:
-            import os
-            repo_root = os.getcwd()
-            if os.path.basename(repo_root) == ".agent":
-                repo_root = os.path.dirname(repo_root)
-            full_path = os.path.abspath(os.path.join(repo_root, active_file))
-            
+            full_path = os.path.abspath(os.path.join(_repo_root(), active_file))
+
             unsaved = ctx_json.get("unsaved_buffer")
             if unsaved is not None:
                 from ide.virtual_workspace import VirtualWorkspace
@@ -383,34 +491,71 @@ class AgentHTTPHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"error": "Missing 'patches' list"}).encode('utf-8'))
             return
 
+        from collections import defaultdict
+
+        # 1. Validate every edit and confine every path before touching disk.
+        file_edits = defaultdict(list)
         try:
-            from collections import defaultdict
-            file_edits = defaultdict(list)
+            if not isinstance(patches, list):
+                raise ValueError("'patches' must be a list")
             for p in patches:
-                file_edits[p["file_path"]].append(p)
+                if not isinstance(p, dict):
+                    raise ValueError("each patch must be an object")
+                start_line, end_line = int(p["start_line"]), int(p["end_line"])
+                replacement = p["replacement"]
+                if not isinstance(replacement, str):
+                    raise ValueError("'replacement' must be a string")
+                if start_line < 1 or end_line < start_line - 1:
+                    raise ValueError(f"invalid line range {start_line}-{end_line}")
+                full_path = _confine_to_repo(p["file_path"])
+                file_edits[full_path].append((start_line, end_line, replacement))
+        except (KeyError, TypeError, ValueError) as e:
+            self._send_json(400, {"error": f"Invalid patch: {e}"})
+            return
 
-            for file_path, edits in file_edits.items():
-                if not os.path.exists(file_path):
-                    continue
-                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                    content_lines = f.read().splitlines()
+        # 2. Compute every new file body in memory so a bad file aborts the whole batch.
+        new_contents = {}
+        try:
+            for full_path, edits in file_edits.items():
+                if not os.path.isfile(full_path):
+                    raise FileNotFoundError(f"File not found: {full_path}")
+                with open(full_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+                    original = f.read()
+                newline = "\r\n" if "\r\n" in original else "\n"
+                had_trailing_newline = original.endswith(("\n", "\r"))
+                content_lines = original.splitlines()
 
-                # Apply edits in reverse order of start_line to avoid shifting line numbers
-                edits.sort(key=lambda e: e["start_line"], reverse=True)
-                for edit in edits:
-                    start = max(0, edit["start_line"] - 1)
-                    end = max(0, edit["end_line"])
-                    replacement_lines = edit["replacement"].splitlines()
-                    content_lines[start:end] = replacement_lines
+                # Apply bottom-up so earlier line numbers stay valid; reject overlaps,
+                # which would otherwise silently clobber each other.
+                edits.sort(key=lambda e: e[0], reverse=True)
+                prev_start = None
+                for start_line, end_line, replacement in edits:
+                    if prev_start is not None and end_line >= prev_start:
+                        raise ValueError(f"Overlapping edits in {full_path} at line {start_line}")
+                    if start_line - 1 > len(content_lines):
+                        raise ValueError(f"Edit at line {start_line} is past end of {full_path}")
+                    content_lines[start_line - 1:end_line] = replacement.splitlines()
+                    prev_start = start_line
 
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(content_lines) + "\n")
+                body = newline.join(content_lines)
+                if had_trailing_newline or not original:
+                    body += newline
+                new_contents[full_path] = body
+        except FileNotFoundError as e:
+            self._send_json(404, {"error": str(e)})
+            return
+        except ValueError as e:
+            self._send_json(422, {"error": str(e)})
+            return
 
-            self._set_headers(200)
-            self.wfile.write(json.dumps({"status": "applied", "count": len(patches)}).encode('utf-8'))
+        # 3. Write.
+        try:
+            for full_path, body in new_contents.items():
+                with open(full_path, "w", encoding="utf-8", newline="") as f:
+                    f.write(body)
+            self._send_json(200, {"status": "applied", "count": len(patches)})
         except Exception as e:
-            self._set_headers(500)
-            self.wfile.write(json.dumps({"error": f"Failed to apply patches: {e}"}).encode('utf-8'))
+            self._send_json(500, {"error": f"Failed to apply patches: {e}"})
 
     def _serialize_symbol(self, handle: Optional[SymbolHandle]):
         if not handle:
@@ -447,6 +592,8 @@ def run_server(port=8000):
         httpd.server_close()
 
 if __name__ == "__main__":
+    from core.console import ensure_utf8_stdio
+    ensure_utf8_stdio()
     port = 8000
     if len(sys.argv) > 1:
         try:

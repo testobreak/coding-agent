@@ -184,8 +184,9 @@ class StateManager:
         self._ensure_state()
         if not self.state.execution_plan:
             return None
-        from planning.execution_plan import ExecutionPlan
-        return ExecutionPlan.from_dict(self.state.execution_plan)
+        # The planning package (ExecutionPlan) was removed with the legacy agent
+        # planner; return the stored serialized plan instead of crashing on import.
+        return self.state.execution_plan
 
     def set_execution_state(self, state_val: str):
         self._ensure_state()

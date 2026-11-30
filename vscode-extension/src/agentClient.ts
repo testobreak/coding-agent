@@ -127,6 +127,13 @@ export class AgentClient {
                             }
                         }
                     }
+                    // Settle the promise if the server closed the stream without a
+                    // terminal event (no-op if already resolved/rejected above).
+                    reject(new Error(
+                        res.statusCode && res.statusCode >= 400
+                            ? `Request failed with code ${res.statusCode}`
+                            : 'Agent stream ended without a result'
+                    ));
                 });
             });
 
@@ -161,6 +168,12 @@ export class AgentClient {
 
     public static applyPatch(filePath: string, patch: string): Promise<any> {
         return this.post('/apply_patch', { file_path: filePath, patch });
+    }
+
+    /** Apply `patch` to `content` on the agent without writing anything; resolves to the patched text. */
+    public static async previewPatch(content: string, patch: string): Promise<string> {
+        const res = await this.post('/preview_patch', { content, patch });
+        return res.content;
     }
 
     public static sendDiagnostics(diagnostics: any[]): Promise<any> {

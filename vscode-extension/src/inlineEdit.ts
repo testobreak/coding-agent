@@ -19,12 +19,10 @@ export class InlineEditManager {
             const tempFilePath = path.join(tempDir, `agent_proposal_${Date.now()}${ext}`);
             const tempUri = vscode.Uri.file(tempFilePath);
             
-            // Write original content to temp, then apply patch to it
-            fs.writeFileSync(tempFilePath, originalContent, 'utf8');
-            
-            await AgentClient.applyPatch(tempFilePath, patch);
-            
-            const proposedContent = fs.readFileSync(tempFilePath, 'utf8');
+            // Ask the agent to apply the patch in memory (the server refuses to write
+            // outside the repository, so it cannot patch a file in the temp dir).
+            const proposedContent = await AgentClient.previewPatch(originalContent, patch);
+            fs.writeFileSync(tempFilePath, proposedContent, 'utf8');
             
             // Store active proposal
             this.activeProposals.set(originalFilePath, {
