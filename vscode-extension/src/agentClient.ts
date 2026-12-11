@@ -12,6 +12,22 @@ export interface EditorContext {
     unsaved_buffer?: string;
 }
 
+export interface EditProposal {
+    file_path: string;          // absolute path of the file to change
+    proposed_content: string;   // full new file content
+    diff: string;               // unified diff, for display/logging
+}
+
+/** Final payload of /modify. Files on disk are untouched until the user accepts. */
+export interface ModifyResult {
+    status: 'success' | 'no_changes' | 'failed';
+    message?: string;
+    proposals?: EditProposal[];
+    file_path?: string | null;  // first proposal (legacy fields)
+    patch?: string | null;
+    task_id?: string;
+}
+
 export class AgentClient {
     private static baseUrl = 'http://localhost:8000';
 
@@ -127,6 +143,13 @@ export class AgentClient {
                             }
                         }
                     }
+                    // Settle the promise if the server closed the stream without a
+                    // terminal event (no-op if already resolved/rejected above).
+                    reject(new Error(
+                        res.statusCode && res.statusCode >= 400
+                            ? `Request failed with code ${res.statusCode}`
+                            : 'Agent stream ended without a result'
+                    ));
                 });
             });
 
@@ -161,6 +184,12 @@ export class AgentClient {
 
     public static applyPatch(filePath: string, patch: string): Promise<any> {
         return this.post('/apply_patch', { file_path: filePath, patch });
+    }
+
+    /** Apply `patch` to `content` on the agent without writing anything; resolves to the patched text. */
+    public static async previewPatch(content: string, patch: string): Promise<string> {
+        const res = await this.post('/preview_patch', { content, patch });
+        return res.content;
     }
 
     public static sendDiagnostics(diagnostics: any[]): Promise<any> {

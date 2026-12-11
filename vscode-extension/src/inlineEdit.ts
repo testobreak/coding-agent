@@ -7,24 +7,30 @@ import { AgentClient } from './agentClient';
 export class InlineEditManager {
     private static activeProposals = new Map<string, { originalUri: vscode.Uri, tempUri: vscode.Uri, content: string }>();
 
+    /** Show a diff for a SEARCH/REPLACE-style `patch` against the file on disk. */
     public static async showDiffPreview(originalFilePath: string, patch: string) {
-        const originalUri = vscode.Uri.file(originalFilePath);
-        
         try {
             const originalContent = fs.readFileSync(originalFilePath, 'utf8');
-            
+            // Ask the agent to apply the patch in memory (the server refuses to write
+            // outside the repository, so it cannot patch a file in the temp dir).
+            const proposedContent = await AgentClient.previewPatch(originalContent, patch);
+            await this.showProposal(originalFilePath, proposedContent);
+        } catch (e) {
+            vscode.window.showErrorMessage(`Failed to generate diff preview: ${e}`);
+        }
+    }
+
+    /** Show a diff between the file and the agent's full proposed content, with Accept/Reject. */
+    public static async showProposal(originalFilePath: string, proposedContent: string) {
+        const originalUri = vscode.Uri.file(originalFilePath);
+
+        try {
             // Create a temp file to hold the proposed content
             const tempDir = os.tmpdir();
             const ext = path.extname(originalFilePath);
             const tempFilePath = path.join(tempDir, `agent_proposal_${Date.now()}${ext}`);
             const tempUri = vscode.Uri.file(tempFilePath);
-            
-            // Write original content to temp, then apply patch to it
-            fs.writeFileSync(tempFilePath, originalContent, 'utf8');
-            
-            await AgentClient.applyPatch(tempFilePath, patch);
-            
-            const proposedContent = fs.readFileSync(tempFilePath, 'utf8');
+            fs.writeFileSync(tempFilePath, proposedContent, 'utf8');
             
             // Store active proposal
             this.activeProposals.set(originalFilePath, {
@@ -58,7 +64,7 @@ export class InlineEditManager {
         }
     }
 
-    public static acceptProposal(originalFilePath: string) {
+    public static async acceptProposal(originalFilePath: string) {
         const proposal = this.activeProposals.get(originalFilePath);
         if (!proposal) {
             vscode.window.showWarningMessage(`No active proposal found for ${originalFilePath}`);
@@ -66,7 +72,17 @@ export class InlineEditManager {
         }
 
         try {
-            fs.writeFileSync(originalFilePath, proposal.content, 'utf8');
+            // Apply through the editor rather than writing the file underneath it, so
+            // an open (possibly unsaved) document is updated in place, undoable, and
+            // never conflicts with "file changed on disk".
+            const doc = await vscode.workspace.openTextDocument(proposal.originalUri);
+            const fullRange = new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length));
+            const edit = new vscode.WorkspaceEdit();
+            edit.replace(proposal.originalUri, fullRange, proposal.content);
+            if (!(await vscode.workspace.applyEdit(edit))) {
+                throw new Error('the editor rejected the edit');
+            }
+            await doc.save();
             vscode.window.showInformationMessage(`Successfully applied changes to ${path.basename(originalFilePath)}`);
             this.cleanup(originalFilePath, proposal.tempUri);
         } catch (e) {

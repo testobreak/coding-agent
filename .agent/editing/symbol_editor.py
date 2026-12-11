@@ -37,7 +37,7 @@ class SymbolEditor:
         self.retrieval_pipeline = retrieval_pipeline
         self.capabilities = capabilities
         
-        self.resolver = SymbolResolver()
+        self.resolver = SymbolResolver(repo_root=getattr(file_manager, "root", None))
         self.ast_locator = ASTLocator()
         self.patch_generator = PatchGenerator(llm=llm)
         self.patch_applier = PatchApplier()

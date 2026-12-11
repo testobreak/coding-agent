@@ -72,21 +72,39 @@ class TestStreamServer(unittest.TestCase):
             }
         }
 
-        # Mock self.engine.run inside Runtime so it doesn't fail
+        # Stub the cursor runtime with a fake that streams a status event the way
+        # CursorEngine does and returns a preview proposal.
+        seen = {}
+
+        def fake_run_goal(goal, on_progress=None, editor_context=None, preview=False, force_edit=False):
+            seen.update(editor_context=editor_context, preview=preview, force_edit=force_edit)
+            if on_progress:
+                on_progress("status", "Thinking...")
+            return {
+                "status": "success",
+                "message": "SUCCESS",
+                "proposals": [{"file_path": "/repo/src/test.py",
+                               "proposed_content": "modified\n", "diff": "-original\n+modified\n"}],
+                "file_path": "/repo/src/test.py",
+                "patch": "-original\n+modified\n",
+            }
+
         runtime = AgentHTTPHandler.get_runtime()
-        with patch.object(runtime.engine, "run") as mock_engine_run:
-            response = requests.post(f"http://localhost:{self.PORT}/modify", json=payload, stream=True)
+        # Keep the patch active until the stream is fully consumed: requests returns
+        # as soon as headers arrive, while the handler is still running run_goal.
+        with patch.object(runtime, "run_goal", side_effect=fake_run_goal):
+            response = requests.post(f"http://localhost:{self.PORT}/modify", json=payload, stream=True, timeout=30)
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.headers.get("Content-Type"), "text/event-stream")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "text/event-stream")
 
-        events = []
-        for line in response.iter_lines():
-            if line:
-                line_str = line.decode('utf-8')
-                if line_str.startswith("data:"):
-                    event_data = json.loads(line_str.replace("data:", "").strip())
-                    events.append(event_data)
+            events = []
+            for line in response.iter_lines():
+                if line:
+                    line_str = line.decode('utf-8')
+                    if line_str.startswith("data:"):
+                        event_data = json.loads(line_str.replace("data:", "").strip())
+                        events.append(event_data)
 
         self.assertTrue(len(events) >= 2)
         # Verify we got status events
@@ -94,10 +112,34 @@ class TestStreamServer(unittest.TestCase):
         self.assertTrue(len(status_events) > 0)
         self.assertEqual(status_events[0]["content"], "Thinking...")
 
-        # Verify we got the final done event with patch payload
+        # Verify we got the final done event with the proposal payload
         done_events = [e for e in events if e["type"] == "done"]
         self.assertEqual(len(done_events), 1)
         self.assertEqual(done_events[0]["content"]["status"], "success")
+        self.assertEqual(done_events[0]["content"]["proposals"][0]["proposed_content"], "modified\n")
+
+        # The editor's context must reach the engine, in preview + forced-edit mode
+        self.assertEqual(seen["editor_context"].active_file, "src/test.py")
+        self.assertTrue(seen["preview"])
+        self.assertTrue(seen["force_edit"])
+
+    def test_modify_failure_reports_error_event(self):
+        def failing_run_goal(goal, on_progress=None, **kwargs):
+            return {"status": "failed", "message": "FAILED: Symbol 'x' could not be resolved",
+                    "proposals": [], "file_path": None, "patch": None}
+
+        runtime = AgentHTTPHandler.get_runtime()
+        with patch.object(runtime, "run_goal", side_effect=failing_run_goal):
+            response = requests.post(f"http://localhost:{self.PORT}/modify",
+                                     json={"query": "rename x", "editor_context": {}},
+                                     stream=True, timeout=30)
+            events = [json.loads(l.decode("utf-8")[5:].strip())
+                      for l in response.iter_lines() if l and l.startswith(b"data:")]
+
+        types = [e["type"] for e in events]
+        self.assertIn("error", types)
+        self.assertNotIn("done", types)  # a failure must not be reported as success
+        self.assertIn("could not be resolved", events[-1]["content"])
 
     @patch("runtime.fast_path_router.FastPathRouter.route")
     @patch("context.context_builder.ContextBuilder.build_planning_context")

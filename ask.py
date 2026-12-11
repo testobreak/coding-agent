@@ -22,6 +22,9 @@ if str(agent_dir) not in sys.path:
 
 from execution.local_agent import LocalAgent
 
+from core.console import ensure_utf8_stdio
+ensure_utf8_stdio()
+
 
 def parse_args():
     parser = argparse.ArgumentParser(

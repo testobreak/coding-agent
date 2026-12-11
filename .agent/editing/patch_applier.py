@@ -34,10 +34,16 @@ class PatchApplier:
         if "<<<<<<< SEARCH" in patch_str:
             parts = patch_str.split("<<<<<<< SEARCH")
             result = file_content
-            for part in parts[1:]:
+            for block_no, part in enumerate(parts[1:], start=1):
                 if "=======" not in part or ">>>>>>> REPLACE" not in part:
-                    continue
-                sub_parts = part.split("=======")
+                    # A silently skipped block would report success for an edit
+                    # that was never made; fail so the caller can retry/roll back.
+                    raise ValueError(
+                        f"Malformed SEARCH/REPLACE block #{block_no}: missing '=======' or '>>>>>>> REPLACE'"
+                    )
+                # Split only at the first separator: replacement code may itself
+                # contain a line of '=' characters.
+                sub_parts = part.split("=======", 1)
                 search_content = sub_parts[0]
                 # Keep original trailing newlines but strip wrapping marker artifacts
                 if search_content.startswith("\r\n"):
@@ -61,16 +67,23 @@ class PatchApplier:
                 elif replace_part.endswith("\n"):
                     replace_part = replace_part[:-1]
 
-                # Match and replace in file
-                if search_content in result:
+                # An empty SEARCH "matches" at offset 0 and would prepend the
+                # replacement to the top of the file.
+                if not search_content.strip():
+                    raise ValueError(f"Empty SEARCH in block #{block_no}")
+
+                # Match and replace in file. The match must be unique: replacing the
+                # first of several identical snippets (e.g. "return None") edits
+                # whichever copy happens to come first.
+                occurrences = result.count(search_content)
+                if occurrences == 1:
                     result = result.replace(search_content, replace_part, 1)
+                elif occurrences > 1:
+                    raise ValueError(
+                        f"SEARCH block #{block_no} matches {occurrences} places; it must be unique "
+                        f"(include more surrounding lines):\n{search_content}"
+                    )
                 else:
-                    # Fallback to normalized comparison (spacing/bracing ignored) if exact match fails
-                    norm_search = self._normalize(search_content)
-                    if not norm_search:
-                        raise ValueError(f"Empty search block in patch")
-                    
-                    # Search line by line or do a fuzzy search
                     # For safety, raise a clear error so that transaction engine can roll back
                     raise ValueError(f"Could not find exact search block in file content:\n{search_content}")
             return result
@@ -88,7 +101,11 @@ class PatchApplier:
                     end_idx = symbol_info.end_line
                     # Reconstruct lines with replacement
                     lines[start_idx:end_idx] = clean_patch.splitlines()
-                    return "\n".join(lines)
+                    rebuilt = "\n".join(lines)
+                    # splitlines/join drops the file's final newline; keep it
+                    if file_content.endswith("\n"):
+                        rebuilt += "\n"
+                    return rebuilt
             else:
                 raise ValueError("Failed to apply patch: No SEARCH/REPLACE block and symbol information not found.")
 
@@ -215,6 +232,12 @@ class PatchApplier:
                     return modified_bytes.decode("utf-8", errors="replace")
             except Exception as e:
                 print(f"[PatchApplier] apply_span_patch SEARCH/REPLACE failed: {e}")
+                # Never fall through: the fallback below would paste the raw patch,
+                # conflict markers included, over the symbol.
+                raise ValueError(f"SEARCH/REPLACE patch could not be applied to {symbol_info.name}: {e}") from e
+            raise ValueError(
+                f"Symbol {symbol_info.name} moved since it was located; refusing to apply a stale span patch"
+            )
 
         # Fallback to full replacement of the symbol's byte range
         try:

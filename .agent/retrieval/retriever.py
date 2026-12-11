@@ -15,6 +15,9 @@ from retrieval.pgvector_backend import PgVectorBackend
 if TYPE_CHECKING:
     from models.model_service import ModelService
 
+# Max time a semantic search waits for the background indexer before using a partial index.
+INDEX_READY_TIMEOUT_S = float(os.environ.get("AGENT_INDEX_READY_TIMEOUT", 60))
+
 
 class CodeRetriever:
 
@@ -307,6 +310,13 @@ class CodeRetriever:
         if start is None:
             import time as _time
             start = _time.time()
+
+        # BM25/symbol indexes are populated by the background indexer; searching
+        # before it finishes silently returns nothing, so wait (bounded) for it.
+        if not self._index_ready.is_set():
+            print("[Retriever] Waiting for background index to become ready...")
+            if not self._index_ready.wait(timeout=INDEX_READY_TIMEOUT_S):
+                print(f"[Retriever] Index not ready after {INDEX_READY_TIMEOUT_S}s — searching partial index.")
 
         from retrieval.query_intent import RetrievalIntentClassifier
         intent = RetrievalIntentClassifier.classify(query)

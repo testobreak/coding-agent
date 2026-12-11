@@ -85,11 +85,14 @@ def test_symbol_locator():
     assert span1.start_line == 120
     assert span1.symbol_type == "method"
     
-    # 2. Suffix match
-    span2 = locator.locate("updateSalary")
+    # 2. Suffix match (unqualified name resolves to the qualified entry)
+    span2 = locator.locate("updateUser")
     assert span2 is not None
     assert span2.start_line == 120
-    
+
+    # 3. Unknown symbol must not fuzzy-match an unrelated method
+    assert locator.locate("updateSalary") is None
+
     locator.symbols_cache = original_cache
     print("  [OK] SymbolLocator verification passed.")
 

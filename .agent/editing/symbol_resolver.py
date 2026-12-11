@@ -15,10 +15,11 @@ class SymbolResolutionError(Exception):
     pass
 
 class SymbolResolver:
-    def __init__(self, db_session=None, state_manager=None):
+    def __init__(self, db_session=None, state_manager=None, repo_root=None):
         self._inner = ContextResolver()
         self.db_session = db_session
         self.state_manager = state_manager
+        self.repo_root = repo_root
 
     def resolve(self, symbol_name: str, file_path: str = None, allow_fallback: bool = False) -> List[SymbolHandle]:
         """
@@ -43,14 +44,18 @@ class SymbolResolver:
             if exec_mode != ExecutionMode.AGENT:
                 allow_fallback = False
 
+
         resolved_symbols = self._inner.resolve(symbol_name, session=self.db_session)
-        
-        # Filter by file path if provided
-        if file_path and resolved_symbols:
-            filtered = [s for s in resolved_symbols if s.file_path == file_path]
+
+        # Filter by file path if provided. DB paths are repo-relative while editor
+        # paths are usually absolute, so compare normalized absolute paths.
+        full_path = self._abs_path(file_path) if file_path else None
+        if full_path and resolved_symbols:
+            filtered = [s for s in resolved_symbols
+                        if s.file_path and self._abs_path(s.file_path) == full_path]
             if filtered:
                 resolved_symbols = filtered
-                
+
         handles = []
         for i, s in enumerate(resolved_symbols):
             handles.append(SymbolHandle(
@@ -61,47 +66,58 @@ class SymbolResolver:
                 start_line=s.start_line if s.start_line is not None else 1,
                 end_line=s.end_line if s.end_line is not None else 1
             ))
-            
-        # Build fallback handle or raise exception if no symbols were resolved from database but file_path exists
-            repo_root = getattr(self, "repo_root", None) or os.getcwd()
-            full_path = os.path.abspath(os.path.join(repo_root, file_path))
-            if os.path.exists(full_path):
-                # Attempt to locate via dynamic AST parsing on the fly
-                from editing.ast_locator import ASTLocator
-                try:
-                    locator = ASTLocator()
-                    node_info = locator.find_symbol(full_path, symbol_name)
-                    if node_info:
-                        handles.append(SymbolHandle(
-                            symbol_id=f"sym_ast_{symbol_name}",
-                            fqn=symbol_name,
-                            kind=node_info.node_type or "unknown",
-                            file_path=file_path,
-                            start_line=node_info.start_line,
-                            end_line=node_info.end_line
-                        ))
-                except Exception as e:
-                    print(f"[SymbolResolver] AST locator resolution failed: {e}")
 
-                if not handles:
-                    if not allow_fallback:
-                        raise SymbolResolutionError(
-                            f"Could not resolve symbol '{symbol_name}' in database or AST of '{file_path}'"
-                        )
-                    
-                    try:
-                        from ide.virtual_workspace import VirtualWorkspace
-                        lines_count = len(VirtualWorkspace.get_instance().read_file(full_path).splitlines()) or 1
-                    except Exception:
-                        lines_count = 1
-                        
+        # Nothing in the index (unindexed repo, new file, index still building):
+        # locate the symbol directly in the file's AST.
+        if not handles and full_path and os.path.exists(full_path):
+            from editing.ast_locator import ASTLocator
+            try:
+                node_info = ASTLocator().find_symbol(full_path, symbol_name)
+                if node_info:
                     handles.append(SymbolHandle(
-                        symbol_id=f"sym_fallback_{symbol_name}",
+                        symbol_id=f"sym_ast_{symbol_name}",
                         fqn=symbol_name,
-                        kind="fallback",
+                        kind=node_info.node_type or "unknown",
                         file_path=file_path,
-                        start_line=1,
-                        end_line=lines_count
+                        start_line=node_info.start_line,
+                        end_line=node_info.end_line
                     ))
-                
+            except Exception as e:
+                print(f"[SymbolResolver] AST locator resolution failed: {e}")
+
+            if not handles:
+                if not allow_fallback:
+                    raise SymbolResolutionError(
+                        f"Could not resolve symbol '{symbol_name}' in database or AST of '{file_path}'"
+                    )
+
+                try:
+                    from ide.virtual_workspace import VirtualWorkspace
+                    lines_count = len(VirtualWorkspace.get_instance().read_file(full_path).splitlines()) or 1
+                except Exception:
+                    lines_count = 1
+
+                handles.append(SymbolHandle(
+                    symbol_id=f"sym_fallback_{symbol_name}",
+                    fqn=symbol_name,
+                    kind="fallback",
+                    file_path=file_path,
+                    start_line=1,
+                    end_line=lines_count
+                ))
+
         return handles
+
+    def _abs_path(self, path: str) -> str:
+        """Resolve a repo-relative or absolute path against the repository root."""
+        if os.path.isabs(path):
+            return os.path.normcase(os.path.abspath(path))
+        return os.path.normcase(os.path.abspath(os.path.join(self._repo_root(), path)))
+
+    def _repo_root(self) -> str:
+        root = getattr(self, "repo_root", None)
+        if root:
+            return str(root)
+        cwd = os.getcwd()
+        # The server runs from .agent/, but indexed paths are relative to the repo root.
+        return os.path.dirname(cwd) if os.path.basename(cwd) == ".agent" else cwd

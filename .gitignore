@@ -80,3 +80,12 @@ htmlcov/
 # Local LLM/context dumps
 project_dump.txt
 *_dump.txt
+
+# --- Agent runtime artifacts --------------------------------------------
+.agent/backups/
+.agent/logs/*.jsonl
+server_stdout.log
+server_stderr.log
+
+# --- VS Code extension build output (run `npm run compile`) -------------
+vscode-extension/out/

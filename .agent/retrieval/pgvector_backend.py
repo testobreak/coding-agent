@@ -1,9 +1,18 @@
+import os
 import time
 import json
 import hashlib
 from typing import List, Dict, Any, Optional, Protocol
-import psycopg
-from psycopg_pool import ConnectionPool
+
+# psycopg (v3) + psycopg_pool are optional: without them (or without a reachable
+# PostgreSQL) the backend degrades to a no-op and retrieval falls back to the
+# BM25 / symbol channels instead of crashing the whole runtime at import time.
+try:
+    import psycopg  # noqa: F401
+    from psycopg_pool import ConnectionPool
+except ImportError:  # pragma: no cover - depends on environment
+    psycopg = None
+    ConnectionPool = None
 
 class ANNBackend(Protocol):
     """
@@ -55,19 +64,37 @@ class PgVectorBackend:
     """
     def __init__(self, db_config: Optional[Dict[str, Any]] = None, cache_ttl: float = 30.0):
         self.config = {
-            "dbname": "local_cursor",
-            "user": "ashish",
-            "host": "localhost",
-            "port": 5432,
+            "dbname": os.environ.get("PGDATABASE", "local_cursor"),
+            "user": os.environ.get("PGUSER", "ashish"),
+            "host": os.environ.get("PGHOST", "localhost"),
+            "port": int(os.environ.get("PGPORT", 5432)),
             "connect_timeout": 5
         }
         if db_config:
             self.config.update(db_config)
 
+        self.pool = None
+        self.cache = EmbeddingSearchCache(ttl_seconds=cache_ttl)
+
+        if ConnectionPool is None:
+            print("[PgVectorBackend] psycopg/psycopg_pool not installed - pgvector ANN channel disabled.")
+            return
+
         conninfo = f"dbname={self.config['dbname']} user={self.config['user']} host={self.config['host']} port={self.config['port']} connect_timeout={self.config['connect_timeout']}"
         print(f"[PgVectorBackend] Connecting to database '{self.config['dbname']}'...")
-        self.pool = ConnectionPool(conninfo=conninfo, min_size=2, max_size=10)
-        self.cache = EmbeddingSearchCache(ttl_seconds=cache_ttl)
+        pool = None
+        try:
+            pool = ConnectionPool(conninfo=conninfo, min_size=1, max_size=10, open=False)
+            pool.open(wait=True, timeout=self.config["connect_timeout"])
+            self.pool = pool
+        except Exception as e:
+            print(f"[PgVectorBackend Warning] Database unavailable, pgvector ANN channel disabled: {e}")
+            if pool is not None:
+                try:
+                    pool.close()
+                except Exception:
+                    pass
+            return
         self._run_migrations()
 
     def _run_migrations(self):
@@ -105,8 +132,9 @@ class PgVectorBackend:
 
     def close(self):
         """Shutdown the connection pool."""
-        if hasattr(self, "pool"):
+        if getattr(self, "pool", None) is not None:
             self.pool.close()
+            self.pool = None
 
     def search(
         self,
@@ -118,6 +146,9 @@ class PgVectorBackend:
         Main query path. Checks the cache first, then executes the pgvector search.
         If strict pre-filtering returns empty results, falls back to relaxed pre-filtering.
         """
+        if self.pool is None:
+            return []
+
         # 1. Check warm cache
         cached_results = self.cache.get(query_vector, filters)
         if cached_results is not None:

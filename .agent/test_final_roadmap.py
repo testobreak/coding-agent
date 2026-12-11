@@ -1,5 +1,19 @@
 # test_final_roadmap.py
 
+# --- SAFETY GUARD -------------------------------------------------------------
+# This script runs `git reset --hard` on the repository at module level. Never let
+# it run just because something imported it (e.g. pytest collection), and refuse to
+# run when there is uncommitted work it would destroy.
+if __name__ != "__main__":
+    raise ImportError("test_final_roadmap.py is a destructive standalone script (git reset --hard); run it directly with `python test_final_roadmap.py`")
+import subprocess as _sp
+_dirty = _sp.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd="..",
+                 capture_output=True, text=True).stdout.strip()
+if _dirty:
+    raise SystemExit("[ABORT] test_final_roadmap.py would discard uncommitted changes (git reset --hard). "
+                     "Commit or stash them first:\n" + _dirty)
+# ------------------------------------------------------------------------------
+
 import os
 import subprocess
 from execution.validators import ExecutionValidator

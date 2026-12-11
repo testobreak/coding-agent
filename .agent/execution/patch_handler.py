@@ -177,7 +177,7 @@ Your output must be a direct drop-in replacement. Do NOT include line numbers, p
             
         response = self.runtime.llm.chat([
             {"role": "user", "content": patch_prompt}
-        ], task_type=TaskType.CHAT)
+        ], task_type=TaskType.EDIT_SMALL)
         
         cleaned_code = response.strip()
         if cleaned_code.startswith("```"):
@@ -218,7 +218,7 @@ Please output the corrected code block for the entire file. Do NOT include markd
 """
                 repaired_response = self.runtime.llm.chat([
                     {"role": "user", "content": repair_prompt}
-                ], task_type=TaskType.CHAT)
+                ], task_type=TaskType.EDIT_SMALL)
                 
                 cleaned_repair = repaired_response.strip()
                 if cleaned_repair.startswith("```"):

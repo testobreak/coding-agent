@@ -5,6 +5,7 @@
 import json
 from editing.ast_locator import ASTNodeInfo
 from llm.ollama_client import OllamaClient
+from inference.router import TaskType
 
 class PatchGenerator:
     def __init__(self, llm=None):
@@ -65,6 +66,6 @@ OUTPUT SEARCH/REPLACE PATCH:
         response = self.llm.chat([
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
-        ])
+        ], task_type=TaskType.EDIT_SMALL)
 
         return response.strip()

@@ -42,8 +42,8 @@ The system consists of three foundational layers:
 ```
 
 ### 1. `.agent/` — Core Agent Runtime
-* **Two-Stage Code Retrieval (`retrieval/`)**: Hybrid lexical search (BM25), exact symbol matching, dense vector embeddings (`faiss_store.py`), and cross-encoder re-ranking.
-* **AST Patch Engine (`engines/`, `execution/`)**: Locates code targets via Tree-Sitter syntax trees across Java, Python, and TypeScript, computing exact `EditSpan` boundaries to apply atomic patches without corruption.
+* **Two-Stage Code Retrieval (`retrieval/`)**: Hybrid lexical search (BM25), exact symbol matching, dense vector embeddings (`vector_store.py`, optional pgvector ANN via `pgvector_backend.py`), and cross-encoder re-ranking.
+* **AST Patch Engine (`editing/`, `execution/`)**: Locates code targets via Tree-Sitter syntax trees across Java, Python, and TypeScript (`editing/ast_locator.py`), computing exact `EditSpan` boundaries to apply atomic patches without corruption.
 * **Cursor & Inline Runtime (`apps/cursor_runtime.py`, `execution/cursor_engine.py`)**: Manages live editor coordinates (cursor line/column, open tabs, unsaved buffer diffs) and powers Cmd+K inline modifications.
 * **Self-Healing Verification Loop (`validation/`, `execution/`)**: Runs compile validators, test suites, failure routing, and rule-based repair subgraphs.
 
@@ -67,8 +67,12 @@ python .agent/index_repo.py
 
 ### 2. Run Background Agent Server
 ```bash
-python -m runtime.server 8085
+cd .agent
+python -m runtime.server 8000   # the VS Code extension connects to localhost:8000
 ```
+The server only accepts loopback requests from editor clients: requests with a
+non-loopback `Host` or a browser `Origin` are rejected, and patch endpoints refuse
+paths outside the repository root.
 
 ### 3. Ask Codebase Questions (Level 1 & 2 Q&A)
 ```bash

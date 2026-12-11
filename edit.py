@@ -19,6 +19,9 @@ if str(agent_dir) not in sys.path:
 
 from execution.local_agent import LocalAgent, PatchProposal
 
+from core.console import ensure_utf8_stdio
+ensure_utf8_stdio()
+
 
 def colorize_diff(diff_text: str) -> str:
     """Adds ANSI colors to unified diff output."""
