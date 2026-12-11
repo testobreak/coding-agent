@@ -121,7 +121,7 @@ class TestComplexityRouting(unittest.TestCase):
         mock_get_editor.return_value = mock_editor
         
         # Run goal
-        result = self.runtime.run_goal("add logging to math.py")
+        result = self.runtime.run_goal("add logging to def add in math.py")
         
         # Verify it attempted repair
         self.assertEqual(result, "SUCCESS")
@@ -146,11 +146,27 @@ class TestComplexityRouting(unittest.TestCase):
         mock_get_editor.return_value = mock_editor
         
         # Run goal
-        result = self.runtime.run_goal("add logging to math.py")
+        result = self.runtime.run_goal("add logging to def add in math.py")
         
         # Verify double failure
         self.assertEqual(result, "FAILED: SyntaxError2")
         self.assertEqual(mock_editor.modify.call_count, 2)
+
+    @patch("runtime.fast_path_router.FastPathRouter.route")
+    @patch("editing.symbol_editor_factory.build_symbol_editor")
+    def test_patch_without_identifiable_symbol_fails_honestly(self, mock_get_editor, mock_route):
+        # No editor context and no symbol named in the request: refuse rather than
+        # editing a made-up symbol (it used to target a "symbol" called "math.py").
+        mock_route.return_value = RouteDecision(
+            execution_mode=ExecutionMode.PATCH,
+            context_mode=ContextBuilderEnum.SELECTION,
+            confidence=0.95,
+            reason="Single file edit",
+            cost_tier=CostTier.MEDIUM
+        )
+        result = self.runtime.run_goal("add logging to math.py")
+        self.assertTrue(result.startswith("FAILED: Could not tell which symbol"))
+        mock_get_editor.return_value.modify.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

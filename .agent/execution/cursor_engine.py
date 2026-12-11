@@ -10,6 +10,73 @@ from runtime.fast_path_router import FastPathRouter
 from context.context_router import ContextBuilderEnum
 
 
+_SOURCE_EXTENSIONS = {
+    "py", "pyi", "java", "kt", "kts", "scala", "groovy", "ts", "tsx", "js", "jsx", "mjs", "cjs",
+    "go", "rs", "rb", "php", "cs", "c", "h", "cc", "cpp", "hpp", "swift", "m", "mm", "vue",
+    "svelte", "json", "yaml", "yml", "toml", "xml", "html", "css", "scss", "md", "txt", "sql",
+    "sh", "ps1", "gradle", "properties", "ini", "cfg", "lock",
+}
+_NOT_A_SYMBOL = {
+    "that", "which", "the", "a", "an", "this", "it", "to", "in", "for", "of", "with", "and",
+    "or", "so", "on", "at", "by", "from", "is", "are", "be", "all", "each", "every", "its",
+}
+
+
+def symbol_from_goal(goal: str) -> Optional[str]:
+    """Best-effort guess of the code symbol a natural-language edit request names.
+
+    Tried in order: `backticked` names, keyword forms ("method foo", "class Bar",
+    "def baz", "the foo function"), call forms ("foo()"), qualified names
+    ("Svc.run", never file names like "math.py"), then a camelCase identifier.
+    Returns None rather than guessing wildly.
+    """
+    import re
+
+    def clean(name: str) -> Optional[str]:
+        name = name.strip().rstrip("()").strip()
+        if not name or name.lower() in _NOT_A_SYMBOL:
+            return None
+        if "." in name and name.rsplit(".", 1)[1].lower() in _SOURCE_EXTENSIONS:
+            return None  # a file name, not a symbol
+        return name
+
+    for m in re.finditer(r"`([A-Za-z_][\w.]*(?:\(\))?)`", goal):
+        name = clean(m.group(1))
+        if name:
+            return name
+
+    # Drop file paths ("src/AuthService.java", "math.py") so the heuristics below
+    # never mistake a path component for a symbol.
+    ext_alt = "|".join(sorted(_SOURCE_EXTENSIONS, key=len, reverse=True))
+    goal = re.sub(r"[\w./\\-]*\.(?:" + ext_alt + r")\b", " ", goal, flags=re.IGNORECASE)
+
+    kinds = r"(?:method|function|func|def|fn|class|interface|enum|struct|trait|constructor|symbol|component|hook)"
+    for m in re.finditer(kinds + r"\s+(?:named\s+|called\s+)?([A-Za-z_][\w.]*)", goal, re.IGNORECASE):
+        name = clean(m.group(1))
+        if name:
+            return name
+    for m in re.finditer(r"\b([A-Za-z_][\w.]*)\s+" + kinds + r"\b", goal, re.IGNORECASE):
+        name = clean(m.group(1))
+        if name:
+            return name
+
+    for m in re.finditer(r"\b([A-Za-z_][\w.]*)\(\)", goal):
+        name = clean(m.group(1))
+        if name:
+            return name
+
+    for m in re.finditer(r"\b([A-Za-z_]\w*\.[A-Za-z_]\w*)\b", goal):
+        name = clean(m.group(1))
+        if name:
+            return name
+
+    for m in re.finditer(r"\b([a-z]+[A-Z]\w*|[A-Z][a-z0-9]+[A-Z]\w*)\b", goal):
+        name = clean(m.group(1))
+        if name:
+            return name
+    return None
+
+
 class CursorEngine:
     """Stateless, low-latency Cursor execution engine.
     Handles INLINE, PATCH, ASSIST, and ANALYZE requests without rule plans,
@@ -440,7 +507,7 @@ Do NOT include any explanations, markdown code blocks, or commentary in your res
         from inference.router import TaskType
         response = self.llm.chat([
             {"role": "user", "content": prompt}
-        ], task_type=TaskType.CHAT)
+        ], task_type=TaskType.EDIT_SMALL)
 
         cleaned_code = response.strip()
         if cleaned_code.startswith("```"):
@@ -529,7 +596,7 @@ Do NOT include any explanations, markdown code blocks, or commentary in your res
         from inference.router import TaskType
         response = self.llm.chat([
             {"role": "user", "content": prompt}
-        ], task_type=TaskType.CHAT)
+        ], task_type=TaskType.EDIT_SMALL)
 
         cleaned_code = response.strip()
         if cleaned_code.startswith("```"):
@@ -600,16 +667,13 @@ Do NOT include any explanations, markdown code blocks, or commentary in your res
                 print(f"[Lane 2] Failed to resolve enclosing node for symbol: {e}")
 
         if not symbol_name:
-            import re
-            symbol_regex = re.compile(r"\b\w+\.\w+\b")
-            match = symbol_regex.search(goal)
-            if match:
-                symbol_name = match.group(0)
-            else:
-                if primary_file:
-                    symbol_name = os.path.splitext(os.path.basename(primary_file))[0]
-                else:
-                    symbol_name = "Global"
+            symbol_name = symbol_from_goal(goal)
+        if not symbol_name and primary_file:
+            # Last resort: Java/TS files are usually named after their main class
+            symbol_name = os.path.splitext(os.path.basename(primary_file))[0]
+        if not symbol_name:
+            return ("FAILED: Could not tell which symbol to edit. Put the cursor inside it, "
+                    "or name it in the request (e.g. `approveLeave`).")
 
         if on_progress:
             on_progress("status", f"Modifying symbol '{symbol_name}' using SymbolEditor...")
